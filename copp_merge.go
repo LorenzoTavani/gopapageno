@@ -158,42 +158,28 @@ func (w *mergeWorker) parse(s *mergeStack, tokens *LOS[Token], first bool, looka
 	s.push(bottom, true)
 	s.lookahead = lookahead
 
-	// next moves to the next token; after the last one it gives the lookahead.
+	// next moves to the next token, and tells when the chunk is over.
 	var x *Token
 	last := false
 	next := func() {
-		if x = it.Next(); x == nil {
-			x, last = lookahead, true
-		}
+		x = it.Next()
+		last = x == nil
 	}
 
 	next()
 	for {
+		if last {
+			return w.finish(s, lookahead)
+		}
+
 		top := s.terminals.Get()
 		prec := w.g.precedence(top.Type, x.Type)
 
-		// The lookahead is only used to decide, but a pop does not read the input.
 		if prec == PrecTakes && !s.items.Get().Fictitious {
 			if err := w.reduce(s); err != nil {
 				return err
 			}
 			continue
-		}
-
-		if last {
-			switch {
-			case prec == PrecYields:
-				s.stop = stopPushDeferred
-			case prec == PrecEquals && top.Type == TokenTerm && x.Type == TokenTerm:
-				s.stop = stopAccepted
-			case prec == PrecEquals:
-				s.stop = stopShiftDeferred
-			case prec == PrecTakes:
-				s.stop = stopPopPending
-			default:
-				return fmt.Errorf("worker %d: no precedence between %d and %d", w.id, top.Type, x.Type)
-			}
-			return nil
 		}
 
 		switch {
@@ -305,4 +291,191 @@ func (w *mergeWorker) callRule(lhs TokenType, rule uint16, rhs []*Token) *Token 
 	w.g.Func(rule, flags, node, rhs, w.id)
 
 	return node
+}
+
+// mergePiece is an element of the stack of the next chunk, as the recombination
+// reads it (section 10 of the specification, rule 1).
+type mergePiece struct {
+	subtree *Token // the node that enters before the element, or nil
+	first   *Token // the first terminal of the run (st^L)
+	last    *Token // the last terminal of the run (st^R)
+
+	// run is the window of the run. For an element that the next worker pushed
+	// with ⋖ it is the whole window, from the token that opens it; for the bottom
+	// and for a fictitious element it is what follows the first terminal, because
+	// a fictitious push empties the windows.
+	run    []*Token
+	pushed bool
+}
+
+// mergePieces reads the stack of the next chunk from the bottom to the top. The
+// run of an element is in the state saved by the element above it, or in the
+// current state for the top one: in the window of α, or in the window of β if α
+// is a single nonterminal, which is the node between the run and the element above.
+func mergePieces(right *mergeStack) (pieces []mergePiece, subtree *Token) {
+	terminals := right.terminals.HeadIterator()
+	items := right.items.HeadIterator()
+
+	for last, item := terminals.Next(), items.Next(); last != nil && item != nil; last, item = terminals.Next(), items.Next() {
+		pieces = append(pieces, mergePiece{first: item.First, last: last, pushed: !item.Fictitious})
+	}
+	pieces[0].pushed = false // the bottom
+
+	// after reads a state: the node at the start of α, if α is a single
+	// nonterminal, and the window of the run before it.
+	after := func(st CyclicAutomataState) (*Token, []*Token) {
+		if st.CurrentLen == 1 && !right.window.Data[st.CurrentIndex].IsTerminal() {
+			return right.window.Data[st.CurrentIndex], right.window.Slice(st.PreviousIndex, st.PreviousLen)
+		}
+		return nil, right.window.Slice(st.CurrentIndex, st.CurrentLen)
+	}
+
+	items = right.items.HeadIterator()
+	items.Next()
+	for i := range pieces {
+		var next CyclicAutomataState
+		if i+1 < len(pieces) {
+			next = items.Next().CyclicAutomataState
+		} else {
+			next = right.state
+		}
+
+		node, run := after(next)
+		pieces[i].run = run
+		if i+1 < len(pieces) {
+			pieces[i+1].subtree = node
+		} else {
+			subtree = node
+		}
+	}
+
+	return pieces, subtree
+}
+
+// combine joins the stack of the next chunk, right, onto s (section 10 of the
+// specification, rules 1-7; section 11). It reads the pieces of right from the
+// bottom to the top and works on s, without copying it; at the end s takes the
+// lookahead of right, so that it can be combined again.
+func (w *mergeWorker) combine(s, right *mergeStack) error {
+	pieces, subtree := mergePieces(right)
+
+	for _, p := range pieces {
+		if p.subtree != nil {
+			if err := w.enter(s, p.subtree); err != nil {
+				return err
+			}
+		}
+
+		// Pop while the top takes precedence over the first terminal of the run.
+		top := s.terminals.Get()
+		prec := w.g.precedence(top.Type, p.first.Type)
+		for prec == PrecTakes && !s.items.Get().Fictitious {
+			if err := w.reduce(s); err != nil {
+				return err
+			}
+			top = s.terminals.Get()
+			prec = w.g.precedence(top.Type, p.first.Type)
+		}
+
+		switch {
+		case prec == PrecYields:
+			s.push(p.first, false)
+		case prec == PrecEquals && s.items.Length() > 1:
+			w.shift(s, p.first)
+		case prec == PrecEquals || prec == PrecTakes:
+			// ≐ with the bottom of s, or ⋗ with a fictitious top: the element is
+			// transferred, as a fictitious push.
+			s.push(p.first, true)
+		default:
+			return fmt.Errorf("combine: no precedence between %d and %d", top.Type, p.first.Type)
+		}
+
+		if p.pushed && prec != PrecYields {
+			return fmt.Errorf("combine: the next worker pushed %d, which is not pushed again", p.first.Type)
+		}
+
+		if p.last != p.first {
+			s.terminals.Pop()
+			s.terminals.Push(p.last)
+		}
+
+		w.jump(s, p)
+	}
+
+	if subtree != nil {
+		if err := w.enter(s, subtree); err != nil {
+			return err
+		}
+	}
+
+	return w.finish(s, right.lookahead)
+}
+
+// enter puts a node of the next chunk into the windows, as after a pop: the state
+// becomes ⟨A, α⟩. A node always comes after a terminal.
+func (w *mergeWorker) enter(s *mergeStack, node *Token) error {
+	if s.alphaIsNonterminal() {
+		return fmt.Errorf("combine: the node %d comes right after another node", node.Type)
+	}
+
+	s.state.PreviousIndex, s.state.PreviousLen = s.state.CurrentIndex, s.state.CurrentLen
+	s.state.CurrentIndex, s.state.CurrentLen = s.window.Tos, 1
+	s.window.Push(node)
+
+	return nil
+}
+
+// jump brings the rest of the run of p into α (the jump of section 10, rule 4).
+// After a pushed element α is the window of the run as the next worker left it,
+// since the run started at the push in both; otherwise the rest of the run follows
+// α, and every terminal of it may fold a doubled suffix.
+func (w *mergeWorker) jump(s *mergeStack, p mergePiece) {
+	if p.pushed {
+		s.window.Tos = s.state.CurrentIndex
+		for _, t := range p.run {
+			s.window.Push(t)
+		}
+		s.state.CurrentLen = len(p.run)
+		return
+	}
+
+	for _, t := range p.run {
+		s.window.Push(t)
+		s.state.CurrentLen++
+		if t.IsTerminal() {
+			w.fold(s)
+		}
+	}
+}
+
+// finish decides with the lookahead, at the end of a chunk or of a recombination
+// (section 10, rule 7; section 11): it pops while the top takes precedence and is
+// not fictitious, since a pop does not read the input, then records why it stops.
+func (w *mergeWorker) finish(s *mergeStack, lookahead *Token) error {
+	s.lookahead = lookahead
+
+	for {
+		top := s.terminals.Get()
+		prec := w.g.precedence(top.Type, lookahead.Type)
+
+		switch {
+		case prec == PrecTakes && !s.items.Get().Fictitious:
+			if err := w.reduce(s); err != nil {
+				return err
+			}
+			continue
+		case prec == PrecYields:
+			s.stop = stopPushDeferred
+		case prec == PrecEquals && top.Type == TokenTerm && lookahead.Type == TokenTerm:
+			s.stop = stopAccepted
+		case prec == PrecEquals:
+			s.stop = stopShiftDeferred
+		case prec == PrecTakes:
+			s.stop = stopPopPending
+		default:
+			return fmt.Errorf("combine: no precedence between %d and %d", top.Type, lookahead.Type)
+		}
+
+		return nil
+	}
 }

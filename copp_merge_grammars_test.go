@@ -3,6 +3,7 @@ package gopapageno
 import (
 	"strconv"
 	"strings"
+	"testing"
 )
 
 // The grammars of examples/nested/copp and examples/json/copp, for the tests of the
@@ -232,6 +233,56 @@ func treeOf(root *Token, names map[TokenType]string) string {
 	}
 
 	walk(root)
+
+	return sb.String()
+}
+
+// parseChunk parses a chunk with a worker of its own, as in TestMergeWorker.
+func parseChunk(t *testing.T, g *Grammar, names map[TokenType]string, id int, first bool, src, lookahead string) (*mergeWorker, *mergeStack) {
+	t.Helper()
+
+	tokenStacks := NewPool(2, WithConstructor(newStack[*Token]))
+	itemStacks := NewPool(1, WithConstructor(newStack[coppItemState]))
+	s := newMergeStack(tokenStacks, itemStacks)
+
+	w := &mergeWorker{g: g, id: id, ntPool: NewPool[Token](256)}
+	if err := w.parse(s, chunk(names, src), first, chunk(names, lookahead).Get()); err != nil {
+		t.Fatalf("worker %d: %v", id, err)
+	}
+
+	return w, s
+}
+
+// pieceOf writes a piece of the stack of the next chunk: the node that enters
+// before it, the first and the last terminal, then its run, after "run" for an
+// element pushed with ⋖ (the whole window) or after "rest" otherwise.
+func pieceOf(p mergePiece, names map[TokenType]string) string {
+	var sb strings.Builder
+
+	if p.subtree != nil {
+		symbol(&sb, names, p.subtree)
+		sb.WriteString(" then ")
+	}
+
+	symbol(&sb, names, p.first)
+	if p.last != p.first {
+		sb.WriteString("…")
+		symbol(&sb, names, p.last)
+	}
+
+	if p.pushed {
+		sb.WriteString(" run")
+	} else {
+		sb.WriteString(" rest")
+	}
+
+	if len(p.run) == 0 {
+		sb.WriteString(" ε")
+	}
+	for _, t := range p.run {
+		sb.WriteString(" ")
+		symbol(&sb, names, t)
+	}
 
 	return sb.String()
 }

@@ -1,6 +1,11 @@
 package gopapageno
 
-import "testing"
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+)
 
 // TestFoldDoubledSuffix checks the truncation of the new cyclic algorithm
 // (section 11 of the specification) on the grammar of examples/nested/copp,
@@ -241,6 +246,236 @@ func TestMergeWorkerSingleChunk(t *testing.T) {
 			if tree := treeOf(s.alpha()[0], c.names); tree != c.tree {
 				t.Errorf("got  %s\nwant %s", tree, c.tree)
 			}
+		})
+	}
+}
+
+// TestMergePieces checks how the recombination reads the stack of the next chunk
+// (section 11 of the specification): the run of an element is in the state saved
+// by the element above it, in the window of β when that state starts with a node.
+func TestMergePieces(t *testing.T) {
+	g := jsonGrammar()
+
+	_, w2 := parseChunk(t, g, jsonNames, 1, false, "n6 ]7 ,8 s9 :10 n11 ,12 s13 :14 [15 n16", ",17")
+	_, w3 := parseChunk(t, g, jsonNames, 2, false, ",17 n18 ]19 }20", "#")
+
+	check := func(t *testing.T, s *mergeStack, want []string, wantSubtree string) {
+		t.Helper()
+
+		pieces, subtree := mergePieces(s)
+
+		var got []string
+		for _, p := range pieces {
+			got = append(got, pieceOf(p, jsonNames))
+		}
+
+		gotSubtree := "none"
+		if subtree != nil {
+			gotSubtree = jsonNames[subtree.Type]
+		}
+
+		if strings.Join(got, " | ") != strings.Join(want, " | ") || gotSubtree != wantSubtree {
+			t.Errorf("got  %s, node %s\nwant %s, node %s",
+				strings.Join(got, " | "), gotSubtree, strings.Join(want, " | "), wantSubtree)
+		}
+	}
+
+	t.Run("json W2", func(t *testing.T) {
+		check(t, w2, []string{
+			"n₆ rest ε",
+			"]₇ rest ε",
+			",₈…,₁₂ rest P ,₁₂",
+			"s₁₃…:₁₄ run s₁₃ :₁₄",
+			"[₁₅ run [₁₅",
+		}, "V")
+	})
+
+	t.Run("json R3, with the node of the pair c in the state of }", func(t *testing.T) {
+		w, s := parseChunk(t, g, jsonNames, 1, false, "n6 ]7 ,8 s9 :10 n11 ,12 s13 :14 [15 n16", ",17")
+		if err := w.combine(s, w3); err != nil {
+			t.Fatal(err)
+		}
+
+		check(t, s, []string{
+			"n₆ rest ε",
+			"]₇ rest ε",
+			",₈…,₁₂ rest P ,₁₂",
+			"P then }₂₀ rest ε",
+		}, "none")
+	})
+}
+
+// TestMergeCombine checks the recombinations of section 10 of the specification
+// against the last rows of their traces, and the tree they build.
+func TestMergeCombine(t *testing.T) {
+	const tree = "V({₀ M(P(s₁ :₂ V([₃ L(V(n₄) ,₅ V(n₆)) ]₇)) ,₈ P(s₉ :₁₀ V(n₁₁)) ,₁₂ P(s₁₃ :₁₄ V([₁₅ L(V(n₁₆) ,₁₇ V(n₁₈)) ]₁₉))) }₂₀)"
+
+	g := jsonGrammar()
+	chunks := func(t *testing.T) (w1 *mergeWorker, s1 *mergeStack, w2 *mergeWorker, s2, s3 *mergeStack) {
+		w1, s1 = parseChunk(t, g, jsonNames, 0, true, "{0 s1 :2 [3 n4 ,5", "n6")
+		w2, s2 = parseChunk(t, g, jsonNames, 1, false, "n6 ]7 ,8 s9 :10 n11 ,12 s13 :14 [15 n16", ",17")
+		_, s3 = parseChunk(t, g, jsonNames, 2, false, ",17 n18 ]19 }20", "#")
+		return
+	}
+
+	expect := func(t *testing.T, s *mergeStack, stack, state string, stop mergeStop) {
+		t.Helper()
+		gotStack, gotState := traceOf(s, jsonNames)
+		if gotStack != stack || gotState != state || s.stop != stop {
+			t.Errorf("got %s | %s, stop %d\nwant %s | %s, stop %d", gotStack, gotState, s.stop, stack, state, stop)
+		}
+	}
+
+	accepted := func(t *testing.T, s *mergeStack) {
+		t.Helper()
+		if s.stop != stopAccepted || !s.alphaIsNonterminal() {
+			stack, state := traceOf(s, jsonNames)
+			t.Fatalf("the input is not accepted: %s | %s, stop %d", stack, state, s.stop)
+		}
+		if got := treeOf(s.alpha()[0], jsonNames); got != tree {
+			t.Errorf("got  %s\nwant %s", got, tree)
+		}
+	}
+
+	t.Run("left to right: R1 = W1 + W2, R2 = R1 + W3", func(t *testing.T) {
+		w1, s1, _, s2, s3 := chunks(t)
+
+		if err := w1.combine(s1, s2); err != nil {
+			t.Fatal(err)
+		}
+		expect(t, s1, "# [{₀,⟨ε, ε⟩] [,₈…,₁₂,⟨P, {⟩] [s₁₃…:₁₄,⟨P,, {⟩] [[₁₅,⟨s:, P,⟩]", "⟨V, [⟩", stopPushDeferred)
+
+		if err := w1.combine(s1, s3); err != nil {
+			t.Fatal(err)
+		}
+		accepted(t, s1)
+	})
+
+	t.Run("as a tree: R3 = W2 + W3, R4 = W1 + R3", func(t *testing.T) {
+		w1, s1, w2, s2, s3 := chunks(t)
+
+		if err := w2.combine(s2, s3); err != nil {
+			t.Fatal(err)
+		}
+		expect(t, s2, "n₆ []₇,⟨ε, ε⟩]ᶠ [,₈…,₁₂,⟨ε, ε⟩]ᶠ [}₂₀,⟨P, P,⟩]ᶠ", "⟨ε, ε⟩", stopPopPending)
+
+		if err := w1.combine(s1, s2); err != nil {
+			t.Fatal(err)
+		}
+		accepted(t, s1)
+	})
+}
+
+// TestMergeTrees checks that the tree does not depend on where the input is cut,
+// nor on the order of the recombinations, against the tree of a single worker.
+// The chunks are separated by |; the lookahead of a chunk is the first token of
+// the next one.
+func TestMergeTrees(t *testing.T) {
+	// nested builds n terms of nested with a cut after the operator that follows
+	// each term in after, and one before the * that follows each term in before.
+	nested := func(n int, after, before []int) string {
+		var sb strings.Builder
+		for i := 1; i <= n; i++ {
+			fmt.Fprintf(&sb, "n%d ", i)
+			if i == n {
+				break
+			}
+			if slices.Contains(before, i) {
+				sb.WriteString("| ")
+			}
+			fmt.Fprintf(&sb, "×%d o%d ", i, i)
+			if slices.Contains(after, i) {
+				sb.WriteString("| ")
+			}
+		}
+		return sb.String()
+	}
+
+	cases := []struct {
+		name    string
+		grammar *Grammar
+		names   map[TokenType]string
+		src     string
+	}{
+		{"nested, 8 terms cut after an operator (section 9)", nestedGrammar(), nestedNames, nested(8, []int{6}, nil)},
+		{"nested, 8 terms cut before a *", nestedGrammar(), nestedNames, nested(8, nil, []int{6})},
+		{"nested, 20 terms in three chunks", nestedGrammar(), nestedNames, nested(20, []int{6, 13}, nil)},
+		{"nested, 20 terms cut before two *", nestedGrammar(), nestedNames, nested(20, nil, []int{6, 13})},
+		{"nested, 20 terms cut in both ways", nestedGrammar(), nestedNames, nested(20, []int{5}, []int{12})},
+		{
+			"json, five pairs",
+			jsonGrammar(), jsonNames,
+			"{0 s1 :2 [3 n4 ,5 | n6 ]7 ,8 s9 :10 n11 ,12 s13 :14 n15 ,16 s17 :18 n19 ,20 s21 :22 [23 n24 | ,25 n26 ]27 }28",
+		},
+		{
+			// In the second chunk the pair b folds the comma after the pair a, the first
+			// terminal of an element that is still on the stack at the end of the chunk.
+			"json, an object in an object, cut inside its members",
+			jsonGrammar(), jsonNames,
+			"{0 s1 :2 | {3 s4 :5 n6 ,7 s8 :9 n10 ,11 s12 :13 n14 | ,15 s16 :17 n18 }19 }20",
+		},
+		{
+			"json, a long array cut inside the cycle",
+			jsonGrammar(), jsonNames,
+			"{0 s1 :2 [3 n4 ,5 n6 ,7 | n8 ,9 n10 ,11 n12 ,13 n14 | ,15 n16 ,17 n18 ]19 }20",
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			parts := strings.Split(c.src, "|")
+
+			// The tree of a single worker on the whole input.
+			_, whole := parseChunk(t, c.grammar, c.names, 0, true, strings.Join(parts, " "), "#")
+			if whole.stop != stopAccepted {
+				t.Fatalf("a single worker does not accept the input: stop %d", whole.stop)
+			}
+			want := treeOf(whole.alpha()[0], c.names)
+
+			parseAll := func(t *testing.T) ([]*mergeWorker, []*mergeStack) {
+				var workers []*mergeWorker
+				var stacks []*mergeStack
+				for i, part := range parts {
+					lookahead := "#"
+					if i+1 < len(parts) {
+						lookahead = strings.Fields(parts[i+1])[0]
+					}
+					w, s := parseChunk(t, c.grammar, c.names, i, i == 0, part, lookahead)
+					workers, stacks = append(workers, w), append(stacks, s)
+				}
+				return workers, stacks
+			}
+
+			check := func(t *testing.T, s *mergeStack) {
+				t.Helper()
+				if s.stop != stopAccepted || !s.alphaIsNonterminal() {
+					stack, state := traceOf(s, c.names)
+					t.Fatalf("not accepted: %s | %s, stop %d", stack, state, s.stop)
+				}
+				if got := treeOf(s.alpha()[0], c.names); got != want {
+					t.Errorf("got  %s\nwant %s", got, want)
+				}
+			}
+
+			t.Run("left to right", func(t *testing.T) {
+				workers, stacks := parseAll(t)
+				for i := 1; i < len(stacks); i++ {
+					if err := workers[0].combine(stacks[0], stacks[i]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				check(t, stacks[0])
+			})
+
+			t.Run("right to left", func(t *testing.T) {
+				workers, stacks := parseAll(t)
+				for i := len(stacks) - 2; i >= 0; i-- {
+					if err := workers[i].combine(stacks[i], stacks[i+1]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				check(t, stacks[0])
+			})
 		})
 	}
 }
