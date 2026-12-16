@@ -1,6 +1,11 @@
 package gopapageno
 
-import "fmt"
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+)
 
 // foldDoubledSuffix looks for the doubled prefix of a cyclic rule at the end of
 // alpha, the window of the current state (section 11 of the specification). If it
@@ -478,4 +483,116 @@ func (w *mergeWorker) finish(s *mergeStack, lookahead *Token) error {
 
 		return nil
 	}
+}
+
+// initMerge allocates the pools and the workers of the new cyclic algorithm; the
+// pools of the tokens and of the nonterminals are the ones of NewCOPParser.
+func (p *COPParser) initMerge(src []byte, opts *RunOptions) {
+	itemPoolBaseSize := stacksCountFactored[coppItemState](src, opts)
+
+	itemMult := 1.0
+	if itemPoolBaseSize == 0 {
+		itemMult = 1.0 - (0.999 * opts.ParallelFactor)
+	}
+	itemStackLen := stackLengthFor[coppItemState](itemMult)
+
+	p.pools.itemStacks = make([]*Pool[stack[coppItemState]], p.concurrency)
+	p.mergeWorkers = make([]*mergeWorker, p.concurrency)
+
+	for thread := 0; thread < p.concurrency; thread++ {
+		p.pools.itemStacks[thread] = NewPool(itemPoolBaseSize+1, WithConstructor(newStackFactory[coppItemState](itemStackLen)))
+		p.mergeWorkers[thread] = &mergeWorker{g: p.g, id: thread, ntPool: p.pools.nonterminals[thread]}
+	}
+}
+
+// parseMerge parses the chunks with the new cyclic algorithm (section 11 of the
+// specification): a worker for every chunk, all at the same time, then the
+// recombinations, in the order chosen by the reduction strategy. Sweep combines
+// the stacks one after the other from the left; parallel combines the pairs of
+// adjacent stacks at the same time, (0, 1), (2, 3) and so on, until one is left;
+// mixed makes two parallel passes, then a sweep.
+func (p *COPParser) parseMerge(ctx context.Context, tokensLists []*LOS[Token]) (*Token, error) {
+	// A chunk without tokens has nothing to parse and no first token to give to
+	// the chunk before it as lookahead.
+	var chunks []int
+	for i, tokens := range tokensLists {
+		if tokens.Length() > 0 {
+			chunks = append(chunks, i)
+		}
+	}
+	if len(chunks) == 0 {
+		chunks = []int{0}
+	}
+
+	stacks := make([]*mergeStack, len(chunks))
+	workers := make([]*mergeWorker, len(chunks))
+	errs := make([]error, len(chunks))
+
+	var wg sync.WaitGroup
+	for k, i := range chunks {
+		lookahead := &Token{Type: TokenTerm}
+		if k+1 < len(chunks) {
+			lookahead = tokensLists[chunks[k+1]].HeadIterator().Next()
+		}
+
+		stacks[k] = newMergeStack(p.pools.stacks[i], p.pools.itemStacks[i])
+		workers[k] = p.mergeWorkers[i]
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[k] = workers[k].parse(stacks[k], tokensLists[i], k == 0, lookahead)
+		}()
+	}
+	wg.Wait()
+
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
+	}
+
+	for passes := 0; len(stacks) > 1; passes++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		if p.reductionStrategy == ReductionSweep || (p.reductionStrategy == ReductionMixed && passes >= 2) {
+			for k := 1; k < len(stacks); k++ {
+				if err := workers[0].combine(stacks[0], stacks[k]); err != nil {
+					return nil, err
+				}
+			}
+			stacks = stacks[:1]
+			break
+		}
+
+		pairs := len(stacks) / 2
+		errs = make([]error, pairs)
+		for k := 0; k < pairs; k++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[k] = workers[2*k].combine(stacks[2*k], stacks[2*k+1])
+			}()
+		}
+		wg.Wait()
+
+		if err := errors.Join(errs...); err != nil {
+			return nil, err
+		}
+
+		// The left stack of every pair takes its place; an odd stack at the end waits
+		// for the next pass.
+		left := (len(stacks) + 1) / 2
+		for k := 0; k < left; k++ {
+			stacks[k], workers[k] = stacks[2*k], workers[2*k]
+		}
+		stacks, workers = stacks[:left], workers[:left]
+	}
+
+	s := stacks[0]
+	if s.stop != stopAccepted || !s.alphaIsNonterminal() {
+		return nil, fmt.Errorf("the input is not accepted: the parsing stops with %d", s.stop)
+	}
+
+	return s.alpha()[0], nil
 }

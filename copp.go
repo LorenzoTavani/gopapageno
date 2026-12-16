@@ -11,12 +11,16 @@ type COPParser struct {
 
 	concurrency       int
 	reductionStrategy ReductionStrategy
+	cyclicAlgorithm   CyclicAlgorithm
 
 	// Pools
 	pools struct {
 		stacks       []*Pool[stack[*Token]]
 		nonterminals []*Pool[Token]
 		stateStacks  []*Pool[stack[CyclicAutomataState]]
+
+		// Only for CyclicMerge: the states saved by the elements of the stacks.
+		itemStacks []*Pool[stack[coppItemState]]
 
 		// These are only used when reducing using a single sweep.
 		sweepInput      *Pool[stack[Token]]
@@ -26,6 +30,9 @@ type COPParser struct {
 
 	workers []*coppWorker
 	results []*COPPStack
+
+	// Only for CyclicMerge.
+	mergeWorkers []*mergeWorker
 }
 
 // NewCOPParser allocates all required resources for a COPParser to be usable.
@@ -34,6 +41,7 @@ func NewCOPParser(g *Grammar, src []byte, opts *RunOptions) *COPParser {
 		g:                 g,
 		concurrency:       opts.Concurrency,
 		reductionStrategy: opts.ReductionStrategy,
+		cyclicAlgorithm:   opts.CyclicAlgorithm,
 		workers:           make([]*coppWorker, opts.Concurrency),
 		results:           make([]*COPPStack, opts.Concurrency),
 	}
@@ -62,7 +70,14 @@ func NewCOPParser(g *Grammar, src []byte, opts *RunOptions) *COPParser {
 	for thread := 0; thread < p.concurrency; thread++ {
 		p.pools.stacks[thread] = NewPool(stackPoolBaseSize+1, WithConstructor(newStackFactory[*Token](stackLen)))
 		p.pools.nonterminals[thread] = NewPool[Token](int(float64(ntPoolBaseSize) * ntMultiplier))
-		p.pools.stateStacks[thread] = NewPool(stackPoolBaseSize+1, WithConstructor(newStackFactory[CyclicAutomataState](stackLen)))
+		if p.cyclicAlgorithm != CyclicMerge {
+			p.pools.stateStacks[thread] = NewPool(stackPoolBaseSize+1, WithConstructor(newStackFactory[CyclicAutomataState](stackLen)))
+		}
+	}
+
+	if p.cyclicAlgorithm == CyclicMerge {
+		p.initMerge(src, opts)
+		return p
 	}
 
 	// If reduction is sweep or mixed, we create another stack and input for the final pass.
@@ -87,6 +102,10 @@ func NewCOPParser(g *Grammar, src []byte, opts *RunOptions) *COPParser {
 
 // Parse performs C-OPG parsing of the provided tokensLists, returning the root of the resulting parse tree.
 func (p *COPParser) Parse(ctx context.Context, tokensLists []*LOS[Token]) (*Token, error) {
+	if p.cyclicAlgorithm == CyclicMerge {
+		return p.parseMerge(ctx, tokensLists)
+	}
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 

@@ -124,7 +124,9 @@ func TestOneThread(t *testing.T) {
 // the one of commit 46dea04), so it is not caused by those changes.
 //
 // The test passes while the problem exists. When it starts failing, the problem
-// is fixed: move these cases into TestOneThread and delete this test.
+// is fixed: move these cases into TestOneThread and delete this test. The test
+// runs the algorithm of today, the default; the new cyclic algorithm parses the
+// same inputs (TestCyclicMerge).
 //
 // Eight terms are the smallest input that fails: the second worker gets only
 // "7 *+=+= 8". Before the fix of the binary searches in grammar.go the cut

@@ -20,6 +20,7 @@ type RunOptions struct {
 	Concurrency        int
 	InitialConcurrency int
 	ReductionStrategy  ReductionStrategy
+	CyclicAlgorithm    CyclicAlgorithm
 
 	AvgTokenLength int
 	ParallelFactor float64
@@ -69,6 +70,14 @@ func WithMemoryProfiling(w io.Writer) RunnerOpt {
 func WithReductionStrategy(strat ReductionStrategy) RunnerOpt {
 	return func(r *Runner) {
 		r.Options.ReductionStrategy = strat
+	}
+}
+
+// WithCyclicAlgorithm sets the algorithm of the parser of cyclic grammars (COPP).
+// The default is CyclicReparse.
+func WithCyclicAlgorithm(algorithm CyclicAlgorithm) RunnerOpt {
+	return func(r *Runner) {
+		r.Options.CyclicAlgorithm = algorithm
 	}
 }
 

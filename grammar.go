@@ -43,6 +43,31 @@ func (s ReductionStrategy) String() string {
 	}
 }
 
+// A CyclicAlgorithm chooses how the parser of cyclic grammars (COPP) parses the
+// chunks and joins their results.
+type CyclicAlgorithm uint8
+
+const (
+	// CyclicReparse puts aside the tokens that a worker cannot reduce, then
+	// flattens the stacks of the workers into a new input and parses it again.
+	CyclicReparse CyclicAlgorithm = iota
+	// CyclicMerge follows section 2.4 of the book: the workers make fictitious
+	// pushes and leave deferred pushes and pending pops, then the recombination
+	// joins their stacks piece by piece.
+	CyclicMerge
+)
+
+func (a CyclicAlgorithm) String() string {
+	switch a {
+	case CyclicReparse:
+		return "reparse"
+	case CyclicMerge:
+		return "merge"
+	default:
+		return "unknown"
+	}
+}
+
 type ParsingStrategy uint8
 
 const (
