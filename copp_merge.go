@@ -90,7 +90,7 @@ const (
 type mergeStack struct {
 	terminals *LOPS[Token]        // the last terminal of every element, the bottom first
 	items     *LOS[coppItemState] // the state saved by every element, in step with terminals
-	window    *stack[*Token]      // the tokens of α and β, as StateTokenStack in COPPStack
+	window    *stack[*Token]      // the tokens of α and β, as StateTokenStack in COPPStack; it grows when full (put)
 	state     CyclicAutomataState // the current state: the window of α ends at the top of window
 
 	lookahead *Token    // what comes after the chunk: the first token of the next one, or #
@@ -104,6 +104,20 @@ func newMergeStack(tokenStacks *Pool[stack[*Token]], itemStacks *Pool[stack[copp
 		items:     NewLOS[coppItemState](itemStacks),
 		window:    tokenStacks.Get(),
 	}
+}
+
+// put pushes t on the window. When the window is full it grows, as the lists of
+// the terminals and of the items do with a new stack: the window holds a run for
+// every open element, so its size depends on how deeply the input is nested,
+// which the size of the pools does not foresee. A slice of the window taken before
+// put may no longer be part of it.
+func (s *mergeStack) put(t *Token) {
+	if s.window.Tos == len(s.window.Data) {
+		s.window.Data = append(s.window.Data, nil)
+		s.window.Data = s.window.Data[:cap(s.window.Data)]
+		s.window.Size = len(s.window.Data)
+	}
+	s.window.Push(t)
 }
 
 // alpha returns the tokens of α.
@@ -135,7 +149,7 @@ func (s *mergeStack) push(x *Token, fictitious bool) {
 	}
 
 	// ⟨αa, β⟩ when α is a single nonterminal, otherwise the first token of the new window.
-	s.window.Push(x)
+	s.put(x)
 	s.state.CurrentLen++
 }
 
@@ -216,7 +230,7 @@ func (w *mergeWorker) shift(s *mergeStack, x *Token) {
 		s.state.CurrentLen += s.state.PreviousLen
 	}
 
-	s.window.Push(x)
+	s.put(x)
 	s.state.CurrentLen++
 
 	w.fold(s)
@@ -266,7 +280,7 @@ func (w *mergeWorker) reduce(s *mergeStack) error {
 		PreviousIndex: gammaIndex,
 		PreviousLen:   gammaLen,
 	}
-	s.window.Push(node)
+	s.put(node)
 	s.state.CurrentLen = 1
 
 	return nil
@@ -425,7 +439,7 @@ func (w *mergeWorker) enter(s *mergeStack, node *Token) error {
 
 	s.state.PreviousIndex, s.state.PreviousLen = s.state.CurrentIndex, s.state.CurrentLen
 	s.state.CurrentIndex, s.state.CurrentLen = s.window.Tos, 1
-	s.window.Push(node)
+	s.put(node)
 
 	return nil
 }
@@ -438,14 +452,14 @@ func (w *mergeWorker) jump(s *mergeStack, p mergePiece) {
 	if p.pushed {
 		s.window.Tos = s.state.CurrentIndex
 		for _, t := range p.run {
-			s.window.Push(t)
+			s.put(t)
 		}
 		s.state.CurrentLen = len(p.run)
 		return
 	}
 
 	for _, t := range p.run {
-		s.window.Push(t)
+		s.put(t)
 		s.state.CurrentLen++
 		if t.IsTerminal() {
 			w.fold(s)

@@ -479,3 +479,50 @@ func TestMergeTrees(t *testing.T) {
 		})
 	}
 }
+
+// TestMergeWindowGrows checks that the window of α and β grows when it is full,
+// as the lists of the stack do, instead of stopping with a panic. The window holds
+// a run for every open element, so its size depends on how deeply the input is
+// nested, not on its length. Here every stack has room for four tokens, and the
+// array is nested 50 times.
+func TestMergeWindowGrows(t *testing.T) {
+	const depth = 50
+	open := "{ s : " + strings.Repeat("[ ", depth)
+	closed := "n " + strings.Repeat("] ", depth) + "}"
+
+	g := jsonGrammar()
+	parse := func(id int, first bool, src string, lookahead *Token) (*mergeWorker, *mergeStack) {
+		t.Helper()
+		s := newMergeStack(
+			NewPool(1, WithConstructor(newStackFactory[*Token](4))),
+			NewPool(1, WithConstructor(newStackFactory[coppItemState](4))))
+		w := &mergeWorker{g: g, id: id, ntPool: NewPool[Token](256)}
+		if err := w.parse(s, chunk(jsonNames, src), first, lookahead); err != nil {
+			t.Fatalf("worker %d: %v", id, err)
+		}
+		return w, s
+	}
+	end := &Token{Type: TokenTerm}
+
+	_, whole := parse(0, true, open+closed, end)
+	if whole.stop != stopAccepted || !whole.alphaIsNonterminal() {
+		t.Fatalf("one worker does not accept the input: stop %d", whole.stop)
+	}
+	want := treeOf(whole.alpha()[0], jsonNames)
+
+	// Cut in the middle of the opening brackets: the recombination pushes the
+	// elements of the right stack, and the left window grows again.
+	cut := len("{ s : ") + 2*depth/2
+	right := chunk(jsonNames, open[cut:]+closed)
+	w, left := parse(0, true, open[:cut], right.HeadIterator().Next())
+	_, s := parse(1, false, open[cut:]+closed, end)
+	if err := w.combine(left, s); err != nil {
+		t.Fatal(err)
+	}
+	if left.stop != stopAccepted || !left.alphaIsNonterminal() {
+		t.Fatalf("two workers do not accept the input: stop %d", left.stop)
+	}
+	if got := treeOf(left.alpha()[0], jsonNames); got != want {
+		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
