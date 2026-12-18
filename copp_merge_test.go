@@ -37,6 +37,12 @@ func TestFoldDoubledSuffix(t *testing.T) {
 		},
 	}
 
+	// fold runs the truncation of a worker with a pool of its own.
+	fold := func(alpha []*Token) ([]*Token, bool) {
+		w := &mergeWorker{g: g, ntPool: NewPool[Token](1)}
+		return w.foldDoubledSuffix(alpha)
+	}
+
 	// sameTokens tells whether got and want hold the same tokens, not just equal ones.
 	sameTokens := func(got, want []*Token) bool {
 		if len(got) != len(want) {
@@ -61,7 +67,7 @@ func TestFoldDoubledSuffix(t *testing.T) {
 		v8, x8, o8 := &Token{Type: V}, &Token{Type: TIMES}, &Token{Type: OP}
 		v9, x9, o9 := &Token{Type: V}, &Token{Type: TIMES}, &Token{Type: OP}
 
-		got, folded := g.foldDoubledSuffix([]*Token{o7, v8, x8, o8, v9, x9, o9}, NewPool[Token](1), 0)
+		got, folded := fold([]*Token{o7, v8, x8, o8, v9, x9, o9})
 
 		if !folded || !sameTokens(got, []*Token{o7, v8, x9, o9}) {
 			t.Fatalf("got %v, %t; want o7 v8 x9 o9, true", got, folded)
@@ -88,7 +94,7 @@ func TestFoldDoubledSuffix(t *testing.T) {
 		o7 := &Token{Type: OP}
 		v8, x8, o8 := &Token{Type: V}, &Token{Type: TIMES}, &Token{Type: OP}
 
-		got, folded := g.foldDoubledSuffix([]*Token{o7, v8, x8, o8}, NewPool[Token](1), 0)
+		got, folded := fold([]*Token{o7, v8, x8, o8})
 
 		if folded || !sameTokens(got, []*Token{o7, v8, x8, o8}) {
 			t.Errorf("got %v, %t; want o7 v8 x8 o8, false", got, folded)
@@ -111,7 +117,7 @@ func TestFoldDoubledSuffix(t *testing.T) {
 		v1, x1, o1 := &Token{Type: V, Parent: left}, &Token{Type: TIMES}, &Token{Type: OP}
 		v8, x8, o8 := &Token{Type: V, Parent: right}, &Token{Type: TIMES}, &Token{Type: OP}
 
-		got, folded := g.foldDoubledSuffix([]*Token{v1, x1, o1, v8, x8, o8}, NewPool[Token](1), 0)
+		got, folded := fold([]*Token{v1, x1, o1, v8, x8, o8})
 
 		if !folded || !sameTokens(got, []*Token{v1, x8, o8}) {
 			t.Fatalf("got %v, %t; want v1 x8 o8, true", got, folded)
@@ -524,5 +530,70 @@ func TestMergeWindowGrows(t *testing.T) {
 	}
 	if got := treeOf(left.alpha()[0], jsonNames); got != want {
 		t.Errorf("got  %s\nwant %s", got, want)
+	}
+}
+
+// TestMergeAllocationsDoNotGrow checks that the worker and the recombination do
+// not allocate at every pop or fold. Two workers and a recombination, with the
+// pools made in the same way, must allocate as much for a sum of 2000 terms as
+// for a sum of 200. The semantic action of the tests, buildTree, allocates
+// nothing.
+func TestMergeAllocationsDoNotGrow(t *testing.T) {
+	g := nestedGrammar()
+
+	// sum makes n terms of nested in two chunks, cut after an operator.
+	sum := func(n int) []*LOS[Token] {
+		var left, right strings.Builder
+		for i := 1; i <= n; i++ {
+			sb := &left
+			if i > n/2 {
+				sb = &right
+			}
+			sb.WriteString("n ")
+			if i < n {
+				sb.WriteString("× o ")
+			}
+		}
+		return []*LOS[Token]{chunk(nestedNames, left.String()), chunk(nestedNames, right.String())}
+	}
+
+	allocs := func(chunks []*LOS[Token]) float64 {
+		return testing.AllocsPerRun(5, func() {
+			// The folds set Parent in the tokens: every run starts from clean ones.
+			for _, c := range chunks {
+				it := c.HeadIterator()
+				for tok := it.Next(); tok != nil; tok = it.Next() {
+					tok.Parent, tok.Child, tok.LastChild, tok.Next = nil, nil, nil, nil
+				}
+			}
+
+			var workers [2]*mergeWorker
+			var stacks [2]*mergeStack
+			for i, c := range chunks {
+				stacks[i] = newMergeStack(
+					NewPool(2, WithConstructor(newStack[*Token])),
+					NewPool(1, WithConstructor(newStack[coppItemState])))
+				workers[i] = &mergeWorker{g: g, id: i, ntPool: NewPool[Token](8192)}
+
+				lookahead := &Token{Type: TokenTerm}
+				if i == 0 {
+					lookahead = chunks[1].HeadIterator().Next()
+				}
+				if err := workers[i].parse(stacks[i], c, i == 0, lookahead); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := workers[0].combine(stacks[0], stacks[1]); err != nil {
+				t.Fatal(err)
+			}
+			if stacks[0].stop != stopAccepted {
+				t.Fatalf("not accepted: stop %d", stacks[0].stop)
+			}
+		})
+	}
+
+	small, large := allocs(sum(200)), allocs(sum(2000))
+	if large != small {
+		t.Errorf("200 terms: %v allocations; 2000 terms: %v", small, large)
 	}
 }

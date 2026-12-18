@@ -16,30 +16,31 @@ import (
 // and false if no suffix of alpha is a doubled prefix.
 //
 // The result shares the array of alpha.
-func (g *Grammar) foldDoubledSuffix(alpha []*Token, nonterminals *Pool[Token], thread int) ([]*Token, bool) {
-	types := make([]TokenType, 0, g.MaxPrefixLength)
+func (w *mergeWorker) foldDoubledSuffix(alpha []*Token) ([]*Token, bool) {
+	g := w.g
 
 	for k := 1; k <= g.MaxPrefixLength && k <= len(alpha); k++ {
 		start := len(alpha) - k
 
-		types = types[:0]
+		w.types = w.types[:0]
 		for _, t := range alpha[start:] {
-			types = append(types, t.Type)
+			w.types = append(w.types, t.Type)
 		}
 
-		lhs, rule := g.findPrefixMatch(types)
+		lhs, rule := g.findPrefixMatch(w.types)
 		if lhs == TokenEmpty {
 			continue
 		}
 
 		half := k / 2
-		rhs := append([]*Token(nil), alpha[start:start+half+1]...)
+		w.rhs = append(w.rhs[:0], alpha[start:start+half+1]...)
+		rhs := w.rhs
 
 		first := rhs[0]
 		var flags RuleFlags
 		var lhsToken *Token
 		if first.Parent == nil {
-			lhsToken = nonterminals.Get()
+			lhsToken = w.ntPool.Get()
 			lhsToken.Type = lhs
 			flags = flags.Set(RuleCyclic)
 		} else {
@@ -52,7 +53,7 @@ func (g *Grammar) foldDoubledSuffix(alpha []*Token, nonterminals *Pool[Token], t
 			flags = flags.Set(RuleCombine)
 		}
 
-		g.Func(rule, flags, lhsToken, rhs, thread)
+		g.Func(rule, flags, lhsToken, rhs, w.id)
 		first.Parent = lhsToken
 
 		n := start + 1 + copy(alpha[start+1:], alpha[start+half+1:])
@@ -158,6 +159,13 @@ type mergeWorker struct {
 	g      *Grammar
 	id     int
 	ntPool *Pool[Token]
+
+	// Buffers reused at every pop and fold, so that these do not allocate: the
+	// types of a right-hand side or of a suffix, and a copy of its tokens for the
+	// semantic action. The generated actions read the tokens of rhs into variables
+	// and do not keep the slice, as in the algorithm of today (rhsTokens in copp.go).
+	types []TokenType
+	rhs   []*Token
 }
 
 // parse parses the tokens of a chunk into s (section 11 of the specification).
@@ -238,7 +246,7 @@ func (w *mergeWorker) shift(s *mergeStack, x *Token) {
 
 // fold folds the doubled suffix of α, if there is one, and shortens the window.
 func (w *mergeWorker) fold(s *mergeStack) {
-	if alpha, folded := w.g.foldDoubledSuffix(s.alpha(), w.ntPool, w.id); folded {
+	if alpha, folded := w.foldDoubledSuffix(s.alpha()); folded {
 		s.state.CurrentLen = len(alpha)
 		s.window.Tos = s.state.CurrentIndex + s.state.CurrentLen
 	}
@@ -254,17 +262,18 @@ func (w *mergeWorker) reduce(s *mergeStack) error {
 		rhs = s.window.Slice(s.state.PreviousIndex, s.state.PreviousLen+s.state.CurrentLen)
 	}
 
-	types := make([]TokenType, len(rhs))
-	for i, t := range rhs {
-		types[i] = t.Type
+	w.types = w.types[:0]
+	for _, t := range rhs {
+		w.types = append(w.types, t.Type)
 	}
 
-	lhs, rule := w.g.findRuleMatch(types)
+	lhs, rule := w.g.findRuleMatch(w.types)
 	if lhs == TokenEmpty {
-		return fmt.Errorf("worker %d: no rule for %v", w.id, types)
+		return fmt.Errorf("worker %d: no rule for %v", w.id, w.types)
 	}
 
-	node := w.callRule(lhs, rule, append([]*Token(nil), rhs...))
+	w.rhs = append(w.rhs[:0], rhs...)
+	node := w.callRule(lhs, rule, w.rhs)
 
 	s.terminals.Pop()
 	saved := *s.items.Pop()
